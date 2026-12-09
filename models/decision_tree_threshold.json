@@ -1,0 +1,6 @@
+{
+  "threshold": 0.9904970223422055,
+  "selection_metric": "maximum F1 on host-group out-of-fold training probabilities",
+  "target": "churn=1 means absent from the September 2026 snapshot",
+  "prospective_use_caveat": "Feature snapshot selection for churned listings is retrospective and outcome-conditioned."
+}
