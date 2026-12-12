@@ -6,11 +6,31 @@ generate the top-20 and all-feature importance charts, feature-distribution
 report, geography charts, amenity charts, dashboard data, and listing-pattern
 frequency CSV in `outputs/`.
 
-The churn model compares the December 2025 and September 2026 snapshots.
-Feature and amenity relationships are shown as overlaid density curves: red
-for listings absent in September and green for listings present in both
-snapshots. Amenity indicators are exported as binary columns for amenities
-reported by at least 100 baseline listings.
+All analyses share one listing-level cohort built by
+`01_feature_engineering.ipynb` and `listing_churn_analysis.py`. A listing is
+excluded if it disappears and later reappears, or if it first appears in the
+September 2026 snapshot. For the remaining cohort, `churn=1` means absent in
+September and `churn=0` means present. Retained listings use their June 2026
+row; churned listings use their last observed pre-September row. The `age`
+feature counts three months per observed snapshot from first appearance
+through the selected feature snapshot, inclusive. The notebook writes the
+cohort to `Datasets/cleaned.csv` and its exclusion summary to
+`Datasets/cleaned_cohort_report.json`.
+
+**Modeling limitation:** feature-snapshot selection for churned listings is
+based on when they later disappear. The resulting analysis is retrospective
+and outcome-conditioned; its holdout scores do not establish prospective
+next-quarter performance. A future deployment claim needs a time-aligned
+cohort with predictors available at a common prediction date and multiple
+forecast horizons. Listing-ID absence measures snapshot visibility only; it
+does not establish booking status or confirmed permanent removal.
+
+The feature-analysis script reports class-normalized feature distributions
+and amenity relationships (red for churned, green for retained). Amenity
+indicators are exported for amenities reported by at least 100 eligible
+cohort listings. Random-forest evaluation and the neural-network/KNN
+comparisons use host-grouped holdouts to keep each host on one side of a
+split. Clustering summarizes the same filtered cohort and target.
 
 The dashboard also groups listings by their unique four-snapshot presence
 pattern across December 2025, March 2026, June 2026, and September 2026. Each
@@ -21,15 +41,11 @@ row percentages for every column in each snapshot. A column absent from a
 snapshot is labeled as not present in that dataset.
 
 Supplemental dashboard EDA visualizes listing-ID disappearance by exact host
-portfolio size, without combining portfolio sizes into ranges. The final
-`has_availability` audit compares the same holdout ROC AUC with and without
-that December baseline feature and reports its missingness by September
-presence outcome. A field recorded before the outcome is not direct temporal
-leakage by construction, but availability-field missingness may proxy for
-collection coverage. These analyses describe snapshot visibility only: an ID
-missing in a later scrape does not establish that a listing was booked,
-unavailable for particular dates, or permanently removed. The random holdout
-ablation does not establish future-period generalization or causality.
+portfolio size, without combining portfolio sizes into ranges. The
+`has_availability` audit uses the selected pre-September feature row. Although
+the field itself precedes the September outcome, choosing different feature
+dates based on eventual churn may leak outcome timing; this is reported as a
+retrospective proxy-risk analysis, not a prospective model audit.
 
 At the bottom, descriptive statistics compare the top numeric predictors
 between retained and disappeared listings using medians and interquartile
@@ -39,19 +55,29 @@ The final one-hot encoding section lists the categorical predictors used by
 the model, the number of generated indicator columns, and examples of those
 indicators. Categories with fewer than 25 training examples are grouped.
 
-Run `python3 neural_networks_clustering.py` for the instructor-style logistic
+Run `python3 -m NeuralNetwork.neural_networks_clustering` for the logistic
 regression and Keras neural-network comparison, SHAP feature summaries,
 numeric-feature exploration, K-means and hierarchical clustering, listing
 similarities, and KNN RMSE analysis. Results are saved in
 `outputs/neural_networks_clustering/`. The neural-network comparison uses a
-stratified 80/20 holdout; K-means uses up to 5,000 listings, hierarchical
+stratified host-group holdout; K-means uses up to 5,000 listings, hierarchical
 clustering and pairwise distances use up to 750, and KNN uses up to 7,500 so
 the similarity analyses remain practical. Clustering and similarity results
-are descriptive; the target measures absence from the September snapshot, not
-bookings or confirmed listing removals.
+are descriptive and use the same September cohort and outcome definition.
 The SHAP charts use 50 training listings as the background and limit each
 Kernel SHAP fit to five active one-hot/continuous features to keep explanations
 stable for the expanded feature matrix.
+
+`02_modeling.ipynb` includes the entropy/information-gain demonstration,
+one-hot encoding, train/test evaluation, depth comparison, host-group
+cross-validation, Optuna grid search, OOF threshold selection, confusion
+matrix, ROC/AUC, lift/profit curves, and feature importances. A sliding or
+expanding time-window evaluation is intentionally not claimed for the single
+September endpoint; see the retrospective timing limitation above. Profit
+curves use illustrative normalized benefit/cost values and must be replaced
+with approved business economics before use. The fitted pipeline is saved as
+`models/decision_tree.joblib`; its selected OOF threshold and target definition
+are saved in `models/decision_tree_threshold.json`.
 
 To open the dashboard locally, start a static server from the project root:
 

@@ -25,7 +25,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -45,6 +45,10 @@ MIN_AMENITY_LISTINGS = 100
 
 NON_PREDICTOR_COLUMNS = {
     "id",
+    "churn",
+    "feature_snapshot",
+    "feature_reference_date",
+    "presence_pattern",
     "listing_url",
     "scrape_id",
     "last_scraped",
@@ -130,6 +134,190 @@ def _list_length(value: object) -> float:
 
 def _amenity_key(value: str) -> str:
     return value.strip().casefold()
+
+
+def build_churn_cohort_plan(
+    snapshot_ids: dict[str, pd.Series],
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Choose one pre-September feature snapshot for each eligible listing."""
+    snapshot_names = [month for month, _ in SNAPSHOT_FILES]
+    if set(snapshot_ids) != set(snapshot_names):
+        raise ValueError(
+            "Listing IDs are required for all four configured snapshots."
+        )
+
+    ids_by_snapshot: list[set[str]] = []
+    for month in snapshot_names:
+        ids = snapshot_ids[month].astype("string").str.strip()
+        if ids.isna().any() or ids.eq("").any():
+            raise ValueError(f"{month} snapshot contains missing listing IDs.")
+        if ids.duplicated().any():
+            raise ValueError(f"{month} snapshot contains duplicate listing IDs.")
+        ids_by_snapshot.append(set(ids))
+
+    all_ids = set.union(*ids_by_snapshot)
+    records: list[dict[str, object]] = []
+    reappeared_count = 0
+    september_only_count = 0
+
+    for listing_id in sorted(all_ids):
+        pattern = tuple(int(listing_id in ids) for ids in ids_by_snapshot)
+        seen_present = False
+        absent_after_presence = False
+        reappeared = False
+        for is_present in pattern:
+            if is_present:
+                if absent_after_presence:
+                    reappeared = True
+                    break
+                seen_present = True
+            elif seen_present:
+                absent_after_presence = True
+
+        if reappeared:
+            reappeared_count += 1
+            continue
+        if pattern[-1] and not any(pattern[:-1]):
+            september_only_count += 1
+            continue
+
+        churn = int(not pattern[-1])
+        first_present = pattern.index(1)
+        feature_index = (
+            max(index for index, value in enumerate(pattern[:-1]) if value)
+            if churn
+            else len(snapshot_names) - 2
+        )
+        records.append(
+            {
+                "id": listing_id,
+                "presence_pattern": "".join(map(str, pattern)),
+                "feature_snapshot": snapshot_names[feature_index],
+                "churn": churn,
+                "age": 3 * (feature_index - first_present + 1),
+            }
+        )
+
+    plan = pd.DataFrame.from_records(
+        records,
+        columns=["id", "presence_pattern", "feature_snapshot", "churn", "age"],
+    )
+    if plan.empty:
+        raise ValueError("No eligible listings remain after cohort filtering.")
+
+    feature_snapshot_counts = {
+        month: int(count)
+        for month, count in plan["feature_snapshot"].value_counts().items()
+    }
+    report: dict[str, object] = {
+        "unique_listing_count": len(all_ids),
+        "reappeared_listings_excluded": reappeared_count,
+        "september_only_listings_excluded": september_only_count,
+        "eligible_listing_count": len(plan),
+        "churned_listing_count": int(plan["churn"].sum()),
+        "retained_listing_count": int((plan["churn"] == 0).sum()),
+        "feature_snapshot_counts": feature_snapshot_counts,
+        "age_definition": (
+            "Three months per observed snapshot from first appearance through "
+            "the selected feature snapshot, inclusive."
+        ),
+    }
+    return plan, report
+
+
+def build_modeling_cohort() -> tuple[pd.DataFrame, dict[str, object]]:
+    """Load selected pre-September listing rows and attach the shared target."""
+    snapshot_ids: dict[str, pd.Series] = {}
+    for month, path in SNAPSHOT_FILES:
+        if not path.is_file():
+            raise FileNotFoundError(f"Required listing snapshot not found: {path}")
+        listing_ids = pd.read_csv(
+            path,
+            usecols=["id"],
+            dtype={"id": "string"},
+        )["id"].str.strip()
+        snapshot_ids[month] = listing_ids
+
+    plan, report = build_churn_cohort_plan(snapshot_ids)
+    selected_rows: list[pd.DataFrame] = []
+    cleaning_reports: list[dict[str, object]] = []
+
+    for month, path in SNAPSHOT_FILES:
+        month_plan = plan.loc[plan["feature_snapshot"] == month]
+        selected_ids = set(month_plan["id"])
+        if not selected_ids:
+            continue
+
+        snapshot = pd.read_csv(
+            path,
+            dtype={"id": "string"},
+            low_memory=False,
+        )
+        snapshot.columns = [str(column).strip() for column in snapshot.columns]
+        snapshot["id"] = snapshot["id"].astype("string").str.strip()
+        reference_date = (
+            pd.to_datetime(snapshot["last_scraped"], errors="coerce").max()
+            if "last_scraped" in snapshot
+            else pd.NaT
+        )
+        selected = snapshot.loc[snapshot["id"].isin(selected_ids)].copy()
+        del snapshot
+        cleaned, cleaning_report = clean_listing_snapshot(
+            selected,
+            snapshot_name=month,
+        )
+        cleaned["feature_snapshot"] = month
+        cleaned["feature_reference_date"] = reference_date
+        selected_rows.append(cleaned)
+        cleaning_reports.append(cleaning_report)
+
+    cohort = pd.concat(
+        [
+            frame.dropna(axis="columns", how="all")
+            for frame in selected_rows
+        ],
+        ignore_index=True,
+    )
+    cohort = cohort.merge(
+        plan,
+        on=["id", "feature_snapshot"],
+        how="left",
+        validate="one_to_one",
+    )
+    if cohort["churn"].isna().any() or len(cohort) != len(plan):
+        raise RuntimeError("Selected feature rows do not match the cohort plan.")
+
+    report["cleaning"] = cleaning_reports
+    return cohort, report
+
+
+def listing_host_groups(data: pd.DataFrame) -> pd.Series:
+    """Return host groups, falling back to listing IDs when host IDs are absent."""
+    listing_ids = data["id"].astype("string")
+    if "host_id" not in data:
+        return "listing:" + listing_ids
+    host_ids = data["host_id"].astype("string").str.strip()
+    valid_host_ids = host_ids.notna() & host_ids.ne("")
+    return ("host:" + host_ids).where(valid_host_ids, "listing:" + listing_ids)
+
+
+def host_group_holdout_indices(
+    target: pd.Series,
+    groups: pd.Series,
+    *,
+    n_splits: int = 5,
+    random_state: int = RANDOM_STATE,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Create one stratified holdout fold with hosts kept on one side."""
+    splitter = StratifiedGroupKFold(
+        n_splits=n_splits,
+        shuffle=True,
+        random_state=random_state,
+    )
+    train_indices, test_indices = next(
+        splitter.split(np.zeros(len(target)), target, groups)
+    )
+    return train_indices, test_indices
 
 
 def clean_listing_snapshot(
@@ -273,18 +461,18 @@ def build_amenity_indicators(
 
     for row_index, value in enumerate(amenity_values):
         if not isinstance(value, str):
-            raise ValueError(f"Missing amenity list at baseline row {row_index}.")
+            raise ValueError(f"Missing amenity list at cohort row {row_index}.")
         try:
             parsed = ast.literal_eval(value)
         except (SyntaxError, ValueError) as error:
             raise ValueError(
-                f"Invalid amenity list at baseline row {row_index}.",
+                f"Invalid amenity list at cohort row {row_index}.",
             ) from error
         if not isinstance(parsed, (list, tuple, set)) or not all(
             isinstance(item, str) for item in parsed
         ):
             raise ValueError(
-                f"Unexpected amenity-list format at baseline row {row_index}.",
+                f"Unexpected amenity-list format at cohort row {row_index}.",
             )
 
         normalized = {
@@ -364,7 +552,16 @@ def build_amenity_indicators(
 
 
 def prepare_features(data: pd.DataFrame) -> pd.DataFrame:
-    reference_date = pd.to_datetime(data["last_scraped"], errors="coerce").max()
+    if "feature_reference_date" in data:
+        reference_date = pd.to_datetime(
+            data["feature_reference_date"],
+            errors="coerce",
+        )
+    else:
+        reference_date = pd.to_datetime(
+            data["last_scraped"],
+            errors="coerce",
+        ).max()
     features = data.drop(
         columns=[column for column in NON_PREDICTOR_COLUMNS if column in data],
     ).copy()
@@ -845,7 +1042,7 @@ def build_geography_analysis(
     axis.set_aspect("equal", adjustable="datalim")
     axis.set_xlabel("Longitude")
     axis.set_ylabel("Latitude")
-    axis.set_title("Listing locations by outcome · Dec 2025 → Sep 2026")
+    axis.set_title("Listing locations by outcome · selected snapshot → Sep 2026")
     axis.grid(alpha=0.2, linestyle="--")
     axis.legend(loc="upper left", title="Status")
     figure.tight_layout()
@@ -882,7 +1079,7 @@ def build_geography_analysis(
     axis.set_ylabel("Latitude")
     axis.set_title(
         "Spatial churn rate by location\n"
-        f"Only cells with at least 25 baseline listings · city rate {overall_rate:.1%}",
+        f"Only cells with at least 25 cohort listings · city rate {overall_rate:.1%}",
     )
     axis.grid(alpha=0.18, linestyle="--")
     figure.tight_layout()
@@ -978,7 +1175,7 @@ def build_geography_analysis(
     axis.set_xlabel("Baseline listings absent by Sep 2026 (%)")
     axis.set_title(
         "Neighborhoods with highest and lowest disappearance rates\n"
-        "Only neighborhoods with at least 100 baseline listings"
+        "Only neighborhoods with at least 100 cohort listings"
     )
     axis.grid(axis="x", alpha=0.2)
     axis.legend()
@@ -1223,7 +1420,7 @@ def build_geography_analysis(
                 for row in high_neighborhoods[:4]
             )
             + ". Rates are shown only for neighborhoods with at least "
-            "100 baseline listings."
+            "100 cohort listings."
         ),
         (
             "Listing mix is a plausible contributor: "
@@ -1601,32 +1798,22 @@ def build_supplemental_eda(
         for outcome, outcome_value in (("Retained in Sep", 0), ("Absent in Sep", 1))
     ]
 
-    march_path = SNAPSHOT_FILES[1][1]
-    march = pd.read_csv(
-        march_path,
-        usecols=[
-            "id",
-            "price",
-            "room_type",
-            "neighbourhood_group_cleansed",
-        ],
-        dtype={"id": "string"},
-    )
-    march["price"] = pd.to_numeric(
-        march["price"]
+    price_data = baseline[
+        ["id", "price", "room_type", "neighbourhood_group_cleansed"]
+    ].copy()
+    price_data["disappeared"] = target.to_numpy(dtype=np.int8)
+    price_data["price"] = pd.to_numeric(
+        price_data["price"]
         .astype("string")
         .str.replace(r"[$,]", "", regex=True),
         errors="coerce",
     )
-    march = march.dropna(subset=["price"]).copy()
-    if march.empty:
-        raise ValueError("No March listing prices are available for adjusted EDA.")
-    march["disappeared"] = (~march["id"].isin(snapshot_ids[-1])).astype(
-        np.int8,
-    )
-    march["log_price"] = np.log1p(march["price"])
-    march["room_type"] = march["room_type"].fillna("Unknown").astype(str)
-    march["borough"] = march["neighbourhood_group_cleansed"].fillna(
+    price_data = price_data.dropna(subset=["price"]).copy()
+    if price_data.empty:
+        raise ValueError("No cohort listing prices are available for adjusted EDA.")
+    price_data["log_price"] = np.log1p(price_data["price"])
+    price_data["room_type"] = price_data["room_type"].fillna("Unknown").astype(str)
+    price_data["borough"] = price_data["neighbourhood_group_cleansed"].fillna(
         "Unknown",
     ).astype(str)
     price_band_labels = [
@@ -1635,8 +1822,8 @@ def build_supplemental_eda(
         "Q3",
         "Q4 · highest",
     ]
-    march["price_band"] = pd.qcut(
-        march["price"],
+    price_data["price_band"] = pd.qcut(
+        price_data["price"],
         q=4,
         labels=price_band_labels,
         duplicates="drop",
@@ -1649,7 +1836,7 @@ def build_supplemental_eda(
             "maximum_price": float(group["price"].max()),
             "listing_count": int(len(group)),
         }
-        for label, group in march.groupby("price_band", observed=True)
+        for label, group in price_data.groupby("price_band", observed=True)
     ]
 
     model_features = ["log_price", "room_type", "borough"]
@@ -1672,10 +1859,10 @@ def build_supplemental_eda(
             ),
         ],
     )
-    adjusted_model.fit(march[model_features], march["disappeared"])
+    adjusted_model.fit(price_data[model_features], price_data["disappeared"])
 
     minimum_adjusted_cell_count = 50
-    observed_cells = march.groupby(
+    observed_cells = price_data.groupby(
         ["price_band", "borough", "room_type"],
         observed=True,
         sort=False,
@@ -1739,7 +1926,7 @@ def build_supplemental_eda(
         },
         "host_portfolio": {
             "portfolio_size_definition": (
-                "Exact number of listing IDs per host in Dec 2025; no "
+                "Exact number of eligible listing IDs per host; no "
                 "portfolio-size ranges are combined."
             ),
             "exact_portfolio_sizes": portfolio_summary,
@@ -1747,21 +1934,27 @@ def build_supplemental_eda(
             "host_count": int(len(host_summary)),
         },
         "adjusted_risk_matrix": {
-            "baseline_month": "Mar 2026",
+            "feature_snapshot": (
+                "Selected pre-September snapshot: June for retained listings, "
+                "last observed snapshot for churned listings."
+            ),
             "followup_month": "Sep 2026",
-            "model_sample_count": int(len(march)),
+            "model_sample_count": int(len(price_data)),
             "minimum_cell_count": minimum_adjusted_cell_count,
             "adjustment_note": (
                 "Logistic-regression estimates jointly account for log "
-                "March price, room type, and borough. Each cell estimate is "
-                "at the median March price for its price quartile. These are "
+                "price, room type, and borough using the selected "
+                "pre-September feature row. Each cell estimate is "
+                "at the median price for its price quartile. These are "
                 "descriptive associations, not causal effects."
             ),
             "price_bands": price_bands,
             "cells": adjusted_cells,
         },
         "availability_audit": {
-            "baseline_month": "Dec 2025",
+            "feature_snapshot": (
+                "Selected pre-September snapshot for each listing."
+            ),
             "followup_month": "Sep 2026",
             "field": "has_availability",
             "status_counts": [
@@ -1781,24 +1974,17 @@ def build_supplemental_eda(
 
 
 def main() -> None:
-    baseline, baseline_cleaning_report = clean_listing_snapshot(
-        pd.read_csv(BASELINE_PATH, dtype={"id": "string"}),
-        snapshot_name="Dec 2025",
-    )
-    followup, followup_cleaning_report = clean_listing_snapshot(
-        pd.read_csv(FOLLOWUP_PATH, dtype={"id": "string"}),
-        snapshot_name="Sep 2026",
-    )
-    followup_ids = set(followup["id"].dropna())
-    target = (~baseline["id"].isin(followup_ids)).astype("int8")
+    cohort, cohort_report = build_modeling_cohort()
+    cohort = cohort.reset_index(drop=True)
+    target = cohort["churn"].astype("int8")
     amenity_indicators, amenity_rankings, unique_amenity_count = (
         build_amenity_indicators(
-            baseline["id"],
-            baseline["amenities"],
+            cohort["id"],
+            cohort["amenities"],
             target,
         )
     )
-    features = prepare_features(baseline)
+    features = prepare_features(cohort).reset_index(drop=True)
     numeric_columns = features.select_dtypes(include=["number"]).columns.tolist()
     categorical_columns = [
         column for column in features.columns if column not in numeric_columns
@@ -1809,20 +1995,22 @@ def main() -> None:
 
     model = build_churn_model(numeric_columns, categorical_columns)
 
-    x_train, x_test, y_train, y_test = train_test_split(
-        features,
+    train_indices, test_indices = host_group_holdout_indices(
         target,
-        test_size=0.25,
-        random_state=RANDOM_STATE,
-        stratify=target,
+        listing_host_groups(cohort),
+        n_splits=4,
     )
+    x_train = features.iloc[train_indices]
+    x_test = features.iloc[test_indices]
+    y_train = target.iloc[train_indices]
+    y_test = target.iloc[test_indices]
     model.fit(x_train, y_train)
     predictions = model.predict_proba(x_test)[:, 1]
     auc = roc_auc_score(y_test, predictions)
     availability_feature_present = "has_availability" in features.columns
     if not availability_feature_present:
         raise ValueError(
-            "The prepared baseline features do not contain has_availability.",
+            "The prepared cohort features do not contain has_availability.",
         )
     numeric_without_availability = [
         column for column in numeric_columns if column != "has_availability"
@@ -1875,7 +2063,7 @@ def main() -> None:
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     listing_history = build_listing_presence_history(OUTPUT_DIR)
-    supplemental_eda = build_supplemental_eda(baseline, target)
+    supplemental_eda = build_supplemental_eda(cohort, target)
     availability_missingness = {
         item["outcome"]: item
         for item in supplemental_eda["availability_audit"]["missing_by_outcome"]
@@ -1884,18 +2072,21 @@ def main() -> None:
     absent_missing = availability_missingness["Absent in Sep"]
     supplemental_eda["availability_leakage"] = {
         "feature": "has_availability",
-        "feature_snapshot": "Dec 2025",
+        "feature_snapshot": (
+            "Selected pre-September snapshot: June for retained listings; "
+            "last observed snapshot for churned listings."
+        ),
         "target_snapshot": "Sep 2026",
         "target_definition": (
             "Listing ID absent from the September snapshot, not booked "
             "nights or confirmed listing removal."
         ),
         "direct_temporal_leakage_assessment": (
-            "The feature is read from the December baseline, before the "
-            "September presence outcome is measured, so this code does not "
-            "show direct use of a future target value. Data provenance must "
-            "still be confirmed to rule out future-derived availability "
-            "metadata."
+            "has_availability is read before the September outcome. However, "
+            "the selected feature snapshot for churned listings is chosen "
+            "using their later disappearance time. This retrospective "
+            "selection can leak outcome timing and must not be interpreted "
+            "as a prospective next-quarter validation."
         ),
         "proxy_or_collection_leakage_assessment": (
             "Potentially high: missing availability metadata is strongly "
@@ -1912,18 +2103,18 @@ def main() -> None:
         "missing_rate_retained": float(retained_missing["missing_share"]),
         "missing_rate_absent": float(absent_missing["missing_share"]),
         "train_test_split": (
-            "Same stratified random 75/25 split and Random Forest settings "
-            "for both AUC values."
+            "Same stratified 4-fold host-group holdout and Random Forest "
+            "settings for both AUC values."
         ),
         "recommendation": (
             "Treat the current result as a proxy-risk warning, not proven "
             "target leakage. Validate field timing and scrape missingness; "
-            "report performance with and without this feature and test on "
-            "a later time-based holdout before using predictions."
+            "report performance with and without this feature. Build a "
+            "time-aligned prospective cohort before using predictions."
         ),
     }
     geography_analysis = build_geography_analysis(
-        baseline,
+        cohort,
         target,
         OUTPUT_DIR,
     )
@@ -1958,7 +2149,7 @@ def main() -> None:
     axis.set_xlabel("Share of total random-forest impurity importance")
     axis.set_title(
         "Top 20 Listing Churn Features\n"
-        "December 2025 baseline → September 2026 follow-up"
+        "Selected pre-September features → September 2026 outcome"
     )
     axis.grid(axis="x", alpha=0.25)
     figure.tight_layout()
@@ -1974,7 +2165,7 @@ def main() -> None:
     axis.set_xlabel("Share of total random-forest impurity importance")
     axis.set_title(
         "All Listing Churn Features\n"
-        "December 2025 baseline → September 2026 follow-up"
+        "Selected pre-September features → September 2026 outcome"
     )
     axis.tick_params(axis="y", labelsize=8)
     axis.grid(axis="x", alpha=0.25)
@@ -2041,7 +2232,7 @@ def main() -> None:
                     0.02,
                     0.75,
                     f"Model holdout ROC AUC: {auc:.3f}\n"
-                    f"December listings: {len(baseline):,}\n"
+                    f"Eligible cohort listings: {len(cohort):,}\n"
                     f"Retained: {(target == 0).sum():,}\n"
                     f"Absent by September: {(target == 1).sum():,}",
                     va="top",
@@ -2051,7 +2242,8 @@ def main() -> None:
             figure.suptitle(
                 f"Feature distributions by churn outcome "
                 f"(features {start + 1}–{start + len(page_features)} of 20)\n"
-                "December 2025 → September 2026; red = disappeared, "
+                "Selected pre-September features → September 2026; "
+                "red = disappeared, "
                 "green = retained",
                 fontsize=14,
             )
@@ -2061,14 +2253,12 @@ def main() -> None:
 
     dashboard_data_path = OUTPUT_DIR / "listing_churn_dashboard.json"
     dashboard_data = {
-        "baseline_count": int(len(baseline)),
+        "cohort_count": int(len(cohort)),
+        "cohort_definition": cohort_report,
         "retained_count": int((target == 0).sum()),
         "churned_count": int((target == 1).sum()),
         "holdout_auc": float(auc),
-        "cleaning": {
-            "baseline": baseline_cleaning_report,
-            "followup": followup_cleaning_report,
-        },
+        "cleaning": cohort_report["cleaning"],
         "geography": geography_analysis,
         "listing_history": listing_history,
         "supplemental_eda": supplemental_eda,
@@ -2086,7 +2276,13 @@ def main() -> None:
     with dashboard_data_path.open("w", encoding="utf-8") as file:
         json.dump(dashboard_data, file, indent=2)
 
-    print(f"Baseline listings: {len(baseline):,}")
+    print(f"Eligible listings after cohort filtering: {len(cohort):,}")
+    print(
+        "Excluded reappearing listings: "
+        f"{cohort_report['reappeared_listings_excluded']:,}; "
+        "September-only listings: "
+        f"{cohort_report['september_only_listings_excluded']:,}"
+    )
     print(f"Retained in September 2026: {(target == 0).sum():,}")
     print(f"Absent in September 2026: {(target == 1).sum():,}")
     print(f"Holdout ROC AUC: {auc:.3f}")

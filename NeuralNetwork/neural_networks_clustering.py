@@ -17,7 +17,6 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import pairwise_distances, root_mean_squared_error, roc_auc_score
-from sklearn.model_selection import train_test_split
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -80,6 +79,7 @@ def _load_seaborn():
 def _fit_neural_networks(
     features: pd.DataFrame,
     target: pd.Series,
+    groups: pd.Series,
 ) -> tuple[
     pd.DataFrame,
     np.ndarray,
@@ -99,13 +99,16 @@ def _fit_neural_networks(
     categorical_columns = [
         column for column in features.columns if column not in numeric_columns
     ]
-    x_train, x_test, y_train, y_test = train_test_split(
-        features,
+    train_indices, test_indices = churn_analysis.host_group_holdout_indices(
         target,
-        test_size=0.2,
+        groups,
+        n_splits=5,
         random_state=RANDOM_STATE,
-        stratify=target,
     )
+    x_train = features.iloc[train_indices]
+    x_test = features.iloc[test_indices]
+    y_train = target.iloc[train_indices]
+    y_test = target.iloc[test_indices]
 
     preprocessor = _build_preprocessor(numeric_columns, categorical_columns)
     x_train_encoded = preprocessor.fit_transform(x_train)
@@ -310,7 +313,7 @@ def _plot_feature_exploration(
         axis.tick_params(labelsize=7)
     for axis in axes.flat[len(columns) :]:
         axis.axis("off")
-    figure.suptitle("Baseline Listing Numeric Feature Distributions")
+    figure.suptitle("Selected Pre-September Listing Feature Distributions")
     figure.tight_layout()
     figure.savefig(OUTPUT_DIR / "numeric_feature_histograms.png", dpi=160)
     plt.close(figure)
@@ -621,18 +624,24 @@ def _run_similarity_and_hierarchical_analysis(
 def _run_knn_analysis(
     numeric_features: pd.DataFrame,
     target: pd.Series,
+    groups: pd.Series,
 ) -> None:
     knn_sample = numeric_features.sample(
         n=min(MAX_KNN_LISTINGS, len(numeric_features)),
         random_state=CLUSTER_RANDOM_STATE,
     )
-    x_train, x_test, y_train, y_test = train_test_split(
-        knn_sample,
-        target.loc[knn_sample.index],
-        test_size=0.2,
+    sample_target = target.loc[knn_sample.index]
+    sample_groups = groups.loc[knn_sample.index]
+    train_indices, test_indices = churn_analysis.host_group_holdout_indices(
+        sample_target,
+        sample_groups,
+        n_splits=5,
         random_state=CLUSTER_RANDOM_STATE,
-        stratify=target.loc[knn_sample.index],
     )
+    x_train = knn_sample.iloc[train_indices]
+    x_test = knn_sample.iloc[test_indices]
+    y_train = sample_target.iloc[train_indices]
+    y_test = sample_target.iloc[test_indices]
     imputer = SimpleImputer(strategy="median")
     x_train_imputed = imputer.fit_transform(x_train)
     x_test_imputed = imputer.transform(x_test)
@@ -683,34 +692,38 @@ def _run_knn_analysis(
 
 def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    baseline = pd.read_csv(
-        churn_analysis.BASELINE_PATH,
-        dtype={"id": "string"},
-    )
-    followup_ids = set(
-        pd.read_csv(
-            churn_analysis.FOLLOWUP_PATH,
-            usecols=["id"],
-            dtype={"id": "string"},
-        )["id"],
-    )
-    target = (~baseline["id"].isin(followup_ids)).astype("int8")
-    features = churn_analysis.prepare_features(baseline)
+    cohort, cohort_report = churn_analysis.build_modeling_cohort()
+    cohort = cohort.reset_index(drop=True)
+    target = cohort["churn"].astype("int8")
+    groups = churn_analysis.listing_host_groups(cohort)
+    features = churn_analysis.prepare_features(cohort).reset_index(drop=True)
     numeric_features = features.select_dtypes(include=["number"])
 
     if numeric_features.empty:
         raise ValueError("No numeric listing features are available for analysis.")
 
-    print(f"Baseline listings: {len(baseline):,}")
+    print(f"Eligible listings after cohort filtering: {len(cohort):,}")
+    print(
+        "Excluded reappearing listings: "
+        f"{cohort_report['reappeared_listings_excluded']:,}; "
+        "September-only listings: "
+        f"{cohort_report['september_only_listings_excluded']:,}"
+    )
     print(f"Retained in September 2026: {(target == 0).sum():,}")
     print(f"Absent in September 2026: {(target == 1).sum():,}")
     print(
         "The target is listing-ID absence from the September snapshot; "
         "it does not establish a booking or permanent removal.",
     )
+    print(
+        "Feature rows are selected retrospectively: churned listings use "
+        "their last observed pre-September snapshot, retained listings use "
+        "June 2026. This outcome-conditioned timing must not be interpreted "
+        "as a prospective next-quarter evaluation."
+    )
 
     _, x_train_scaled, x_test_scaled, feature_names, predict = (
-        _fit_neural_networks(features, target)
+        _fit_neural_networks(features, target, groups)
     )
     _run_shap_analysis(
         x_train_scaled,
@@ -729,14 +742,14 @@ def main() -> None:
         columns=numeric_features.columns,
         index=numeric_features.index,
     )
-    _run_kmeans(scaled_features, baseline, target)
+    _run_kmeans(scaled_features, cohort, target)
     _run_similarity_and_hierarchical_analysis(
         scaled_features,
         numeric_features,
-        baseline,
+        cohort,
         target,
     )
-    _run_knn_analysis(numeric_features, target)
+    _run_knn_analysis(numeric_features, target, groups)
 
     print(f"Saved neural-network and clustering analysis in {OUTPUT_DIR}")
 

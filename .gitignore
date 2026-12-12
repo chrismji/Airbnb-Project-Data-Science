@@ -17,5 +17,5 @@ missing-id.ipynb
 todo
 
 # fatass file
-Datasets\cleaned.csv
-Training\cleaned.csv
+Datasets/cleaned.csv
+Datasets/cleaned_cohort_report.json
