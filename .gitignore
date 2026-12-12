@@ -16,6 +16,6 @@ test.ipynb
 missing-id.ipynb
 todo
 
-# fatass file
-Datasets/cleaned.csv
-Datasets/cleaned_cohort_report.json
+# Test sets are too large to store online, generate them locally
+Testsets/
+TestsetsFilled/
